@@ -1,0 +1,59 @@
+model: conditional
+setting: univariate
+model_params:
+  backbone_params:
+    input_dim: 1
+    output_dim: 1
+    step_emb: 64
+    num_residual_blocks: 3
+    residual_block: s4
+    hidden_dim: 64
+    dropout: 0.0
+    init_skip: false
+    feature_skip: true
+    bidirectional: true
+  freq: B
+  normalization: longmean
+  context_length: 30
+  prediction_length: 30
+  use_ema: true
+  use_lags: true
+  num_steps: 16
+  solver: midpoint
+  matching: random
+  device: cuda:0
+  optimizer_params:
+    lr: 0.001
+    weight_decay: 0.0001
+  prior_params:
+    kernel: ou
+    gamma: 1
+    context_freqs: 14
+  ema_params:
+    beta: 0.9999
+    update_after_step: 128
+    update_every: 1
+  flow_gp_params:
+    enabled: true
+    l: 2.0
+    alpha: 0.3
+    beta: 0.0
+    noise_scheme: none
+    use_series_corr: true
+    prior_mean: linear
+    series_cov_mode: prior_kernel
+dataset_params:
+  dataset: exchange_rate_nips
+  num_batches_per_epoch: 128
+  batch_size: 64
+trainer_params:
+  gradient_clip_val: 0.5
+  max_epochs: 200
+  num_sanity_val_steps: 0
+evaluation_params:
+  num_samples: 100
+  use_validation_set: true
+  eval_every: 20
+  do_final_eval: true
+seed: 1234
+table7_row: G3_DoubleGP_NoNoise_l2.0

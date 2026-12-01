@@ -26,6 +26,7 @@ from tqdm.auto import tqdm
 from tsflow.callback import EvaluateCallback
 from tsflow.run_artifacts import RunArtifacts
 from tsflow.dataset import get_gts_dataset
+from tsflow.metrics.calibration import compute_calibration_metrics
 from tsflow.model import TSFlowCond
 from tsflow.utils import (
     create_multivariate_transforms,
@@ -57,6 +58,7 @@ def create_model(setting, target_dim, model_params):
         solver=model_params["solver"],
         matching=model_params["matching"],
         sigm=model_params.get("sigm", 0.001),
+        flow_gp_params=model_params.get("flow_gp_params", None),
     )
     model.to(model_params["device"])
     return model
@@ -116,13 +118,16 @@ def evaluate_conditional(
         metrics["m_sum_CRPS"] = metrics["m_sum_mean_wQuantileLoss"]
         select = select + ["m_sum_CRPS"]
     metrics = filter_metrics(metrics, select)
-    [
-        logger.log_metrics(
-            {f"test_{key}": val for key, val in metrics.items()},
-            step=trainer.global_step + 1,
-        )
-        for logger in trainer.loggers
-    ]
+    cal_summary, _ = compute_calibration_metrics(tss, forecasts)
+    metrics.update(cal_summary)
+    if trainer is not None:
+        [
+            logger.log_metrics(
+                {f"test_{key}": val for key, val in metrics.items()},
+                step=trainer.global_step + 1,
+            )
+            for logger in trainer.loggers
+        ]
     results["test"] = dict(**metrics)
     return results
 

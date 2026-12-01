@@ -37,6 +37,8 @@ __MACOSX/
 .aim/
 logs/
 logs_custom/
+logs_double_gp/
+results_double_gp/
 wandb/
 lightning_logs/
 *.ckpt

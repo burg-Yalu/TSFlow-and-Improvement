@@ -11,7 +11,7 @@ from typeguard import typechecked
 
 from tsflow.arch import BackboneModel
 from tsflow.model._base import PREDICTION_INPUT_NAMES, TSFlowBase
-from tsflow.utils.gaussian_process import Q0Dist
+from tsflow.utils.gaussian_process import Q0Dist, get_gp
 from tsflow.utils.util import LongScaler
 from tsflow.utils.variables import Prior, Setting
 
@@ -37,6 +37,7 @@ class TSFlowCond(TSFlowBase):
         solver: str = "euler",
         matching: str = "random",
         sigm: float = 0.001,
+        flow_gp_params: dict | None = None,
     ):
         super().__init__(
             context_length=context_length,
@@ -80,6 +81,121 @@ class TSFlowCond(TSFlowBase):
             freq=self.freq,
             iso=prior_params.get("iso", 1e-1 if self.prior != Prior.ISO else 0),
         )
+
+        # Optional Spatio-Temporal Kronecker Double-GP Flow Bridge (flow-time GP x series-time GP)
+        self.flow_gp_params = dict(flow_gp_params) if flow_gp_params else {}
+        self.use_flow_gp = bool(self.flow_gp_params.get("enabled", False))
+        if self.use_flow_gp:
+            gamma_val = float(prior_params.get("gamma", 1.0))
+            series_mode = self.flow_gp_params.get("series_cov_mode", "prior_kernel")
+            if series_mode == "posterior_corr":
+                cov_s = self.q0.cov_reg.double()
+            else:
+                cov_s = get_gp(
+                    self.prior,
+                    torch.tensor(gamma_val, dtype=torch.float64),
+                    prediction_length,
+                    self.freq,
+                )
+            # Normalize to unit-diagonal correlation matrix so amplitude is controlled purely by (alpha, beta)
+            std_s = torch.sqrt(torch.clamp(torch.diagonal(cov_s), min=1e-8))
+            corr_s = cov_s / (std_s[:, None] * std_s[None, :])
+            corr_s = corr_s + 1e-4 * torch.eye(prediction_length, dtype=torch.float64)
+            L_series = torch.linalg.cholesky(corr_s).float()
+            self.register_buffer("L_series", L_series, persistent=False)
+
+    @typechecked
+    def forward_path(
+        self,
+        x1: TensorType[float, "batch", "length", "num_series"],
+        x0: TensorType[float, "batch", "length", "num_series"],
+        t: TensorType[float],
+    ) -> Tuple[
+        TensorType[float, "batch", "length", "num_series"],
+        TensorType[float, "batch", "length", "num_series"],
+    ]:
+        if not self.use_flow_gp:
+            return super().forward_path(x1, x0, t)
+
+        H = self.prediction_length
+        # Keep observed historical context clean (x0_ctx == x1_ctx -> zero velocity target)
+        psi_ctx = x0[:, :-H, :] + self.sigmin * torch.randn_like(x0[:, :-H, :])
+        dpsi_ctx = torch.zeros_like(psi_ctx)
+
+        x0_f, x1_f = x0[:, -H:, :], x1[:, -H:, :]
+        B, _, C = x0_f.shape
+        device, dtype = x0.device, x0.dtype
+
+        l_val = float(self.flow_gp_params.get("l", 2.0))
+        alpha_val = float(self.flow_gp_params.get("alpha", 1.0))
+        beta_val = float(self.flow_gp_params.get("beta", 0.0))
+        noise_scheme = str(self.flow_gp_params.get("noise_scheme", "none")).lower()
+        use_series_corr = bool(self.flow_gp_params.get("use_series_corr", True))
+        prior_mean_mode = str(self.flow_gp_params.get("prior_mean", "linear")).lower()
+
+        # Closed-form 2x2 conditional GP bridge along flow time t in float64 (zero cancellation error)
+        t_f64 = t.reshape(B).to(torch.float64)
+        inv_l2 = 1.0 / (l_val * l_val)
+        a2 = alpha_val * alpha_val
+        c = torch.exp(torch.tensor(-0.5 * inv_l2, device=device, dtype=torch.float64))
+        denom = a2 * (1.0 - c * c)
+
+        e0 = torch.exp(-0.5 * (t_f64 * t_f64) * inv_l2)
+        e1 = torch.exp(-0.5 * ((t_f64 - 1.0) ** 2) * inv_l2)
+        k11_0, k11_1 = a2 * e0, a2 * e1
+        k21_0 = -a2 * inv_l2 * t_f64 * e0
+        k21_1 = -a2 * inv_l2 * (t_f64 - 1.0) * e1
+
+        # Conditional mean weights A(t) = Sigma_12(t) @ Sigma_obs^{-1}, shape [B, 2, 2]
+        w_s0 = (k11_0 - c * k11_1) / denom
+        w_s1 = (k11_1 - c * k11_0) / denom
+        w_d0 = (k21_0 - c * k21_1) / denom
+        w_d1 = (k21_1 - c * k21_0) / denom
+
+        # Conditional 2x2 flow covariance Sigma_flow(t) and analytical Cholesky L_flow(t)
+        sig11 = torch.clamp(a2 - (w_s0 * k11_0 + w_s1 * k11_1), min=0.0)
+        sig12 = -(w_s0 * k21_0 + w_s1 * k21_1)
+        sig22 = torch.clamp(a2 * inv_l2 - (w_d0 * k21_0 + w_d1 * k21_1), min=0.0)
+
+        eps_var = 1e-12
+        L11 = torch.sqrt(sig11 + eps_var)
+        L21 = torch.where(sig11 > eps_var, sig12 / L11, torch.zeros_like(sig12))
+        L22 = torch.sqrt(torch.clamp(sig22 - L21 * L21, min=0.0))
+
+        # Mean path: shift-equivariant linear prior mean (exact for LongScaler) or zero-mean SE GP
+        t_bc = t_f64.to(dtype).view(B, 1, 1)
+        if prior_mean_mode == "linear":
+            mu_s = (1.0 - t_bc) * x0_f + t_bc * x1_f
+            mu_d = x1_f - x0_f
+        elif prior_mean_mode == "zero":
+            mu_s = w_s0.to(dtype).view(B, 1, 1) * x0_f + w_s1.to(dtype).view(B, 1, 1) * x1_f
+            mu_d = w_d0.to(dtype).view(B, 1, 1) * x0_f + w_d1.to(dtype).view(B, 1, 1) * x1_f
+        else:
+            raise ValueError(f"Unknown prior_mean mode: {prior_mean_mode}")
+
+        # Kronecker spatio-temporal noise: L_flow(t) @ Z @ L_series^T
+        Z = torch.randn((B, 2, H, C), device=device, dtype=dtype)
+        if use_series_corr:
+            Z = torch.einsum("bkhc,lh->bklc", Z, self.L_series.to(dtype))
+
+        z0, z1 = Z[:, 0], Z[:, 1]
+        psi_f = mu_s + L11.to(dtype).view(B, 1, 1) * z0
+        dpsi_f = mu_d + L21.to(dtype).view(B, 1, 1) * z0 + L22.to(dtype).view(B, 1, 1) * z1
+
+        # Optional Table-2 INCREASING NOISE: e(t) = sqrt(beta) * t * eta, de/dt = sqrt(beta) * eta
+        if noise_scheme == "increasing" and beta_val > 0.0:
+            eta = torch.randn((B, H, C), device=device, dtype=dtype)
+            if use_series_corr:
+                eta = torch.einsum("bhc,lh->blc", eta, self.L_series.to(dtype))
+            sb = beta_val ** 0.5
+            psi_f = psi_f + (sb * t_bc) * eta
+            dpsi_f = dpsi_f + sb * eta
+        elif noise_scheme not in ("none", "increasing"):
+            raise ValueError(f"Unknown flow_gp noise_scheme: {noise_scheme}")
+
+        psi = torch.cat([psi_ctx, psi_f], dim=-2)
+        dpsi = torch.cat([dpsi_ctx, dpsi_f], dim=-2)
+        return psi, dpsi
 
     @typechecked
     def _extract_features(
