@@ -24,6 +24,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from tqdm.auto import tqdm
 
 from tsflow.callback import EvaluateCallback
+from tsflow.run_artifacts import RunArtifacts
 from tsflow.dataset import get_gts_dataset
 from tsflow.model import TSFlowCond
 from tsflow.utils import (
@@ -55,6 +56,7 @@ def create_model(setting, target_dim, model_params):
         num_steps=model_params["num_steps"],
         solver=model_params["solver"],
         matching=model_params["matching"],
+        sigm=model_params.get("sigm", 0.001),
     )
     model.to(model_params["device"])
     return model
@@ -93,13 +95,20 @@ def evaluate_conditional(
         batch_size=batch_size,
         device=model_params["device"],
     )
-    forecast_it, ts_it = make_evaluation_predictions(
-        dataset=transformed_testdata,
-        predictor=predictor,
-        num_samples=num_samples,
-    )
-    forecasts = list(tqdm(forecast_it, total=len(transformed_testdata)))
-    tss = list(ts_it)
+    def _run_eval():
+        forecast_it, ts_it = make_evaluation_predictions(
+            dataset=transformed_testdata,
+            predictor=predictor,
+            num_samples=num_samples,
+        )
+        return list(tqdm(forecast_it, total=len(transformed_testdata))), list(ts_it)
+
+    try:
+        forecasts, tss = _run_eval()
+    except torch.cuda.OutOfMemoryError:
+        logging.warning("CUDA OOM during final evaluation - clearing cache and retrying once")
+        torch.cuda.empty_cache()
+        forecasts, tss = _run_eval()
     metrics, _ = evaluator(tss, forecasts)
     metrics["CRPS"] = metrics["mean_wQuantileLoss"]
     select = ["CRPS", "ND", "NRMSE"]
@@ -129,6 +138,7 @@ def main(
     seed=None,
     config=None,
     loggers=[],
+    table7_row="",
 ):
     if logdir:
         Path(logdir).mkdir(parents=True, exist_ok=True)
@@ -224,6 +234,15 @@ def main(
     )
 
     callbacks.append(checkpoint_callback)
+    callbacks.append(
+        RunArtifacts(
+            run_dir=logdir,
+            dataset=dataset_name,
+            row=table7_row,
+            seed=seed,
+            eval_every=evaluation_params.get("eval_every", 20),
+        )
+    )
     trainer = pl.Trainer(
         accelerator="gpu" if torch.cuda.is_available() else None,
         devices=[int(model_params["device"].split(":")[-1])],
@@ -238,37 +257,68 @@ def main(
     trainer.fit(model, train_dataloaders=data_loader)
     logging.info("Training completed.")
 
+    # ---- audit artefacts: config copy + hash -------------------------------
+    import hashlib, json, shutil
+    try:
+        cfg_bytes = Path(config).read_bytes()
+        shutil.copyfile(config, Path(logdir) / "config.yaml")
+    except Exception:
+        cfg_bytes = str(config).encode()
+    cfg_hash = hashlib.sha256(cfg_bytes).hexdigest()[:12]
+    with open(Path(logdir) / "resolved_config.yaml", "w") as fp:
+        yaml.dump({"config": config, "config_hash": cfg_hash}, fp)
+
+    # ---- checkpoints: best (for test) + last (for resume) ------------------
+    ckpt_dir = Path(logdir) / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
     best_ckpt_path = Path(logdir) / "best_checkpoint.ckpt"
     if not best_ckpt_path.exists():
         torch.save(
             torch.load(checkpoint_callback.best_model_path)["state_dict"],
             best_ckpt_path,
         )
-    logging.info(f"Loading {best_ckpt_path}.")
+    shutil.copyfile(best_ckpt_path, ckpt_dir / "best.ckpt")
+    last_src = Path(checkpoint_callback.last_model_path) if checkpoint_callback.last_model_path else None
+    if last_src is not None and last_src.exists():
+        shutil.copyfile(last_src, ckpt_dir / "last.ckpt")
+
+    _ck_size = best_ckpt_path.stat().st_size
+    _ck_sha = hashlib.sha256(best_ckpt_path.read_bytes()).hexdigest()
+    logging.info(f"Loading {best_ckpt_path} (bytes={_ck_size}, sha256={_ck_sha})")
     best_state_dict = torch.load(best_ckpt_path)
     model.load_state_dict(best_state_dict, strict=True)
 
+    eval_num_samples = 100
     metrics = (
-        evaluate_conditional(model_params, model, test_data, transformation, trainer)
+        evaluate_conditional(
+            model_params, model, test_data, transformation, trainer,
+            num_samples=eval_num_samples,
+        )
         if evaluation_params.get("do_final_eval", True)
         else "Final eval not performed"
     )
 
+    status = "ok" if isinstance(metrics, dict) else "no_final_eval"
+    result = {
+        "config": config,
+        "config_hash": cfg_hash,
+        "version": trainer.logger.version,
+        "metrics": metrics,
+        "checkpoint": "checkpoints/best.ckpt",
+        "eval_num_samples": eval_num_samples,
+        "epochs": trainer_params["max_epochs"],
+        "status": status,
+    }
+    with open(Path(logdir) / "results.json", "w") as fp:
+        json.dump(result, fp, indent=2, ensure_ascii=False)
     with open(Path(logdir) / "results.yaml", "w") as fp:
-        yaml.dump(
-            {
-                "config": config,
-                "version": trainer.logger.version,
-                "metrics": metrics,
-            },
-            fp,
-        )
+        yaml.dump(result, fp)
     return metrics
 
 
 if __name__ == "__main__":
     # Setup Logger
-    logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 
     # Setup argparse
     parser = argparse.ArgumentParser()
@@ -291,5 +341,12 @@ if __name__ == "__main__":
     config.update(config_updates)
     aim_logger = AimLogger()
     aim_logger.log_hyperparams(config)
-    config["logdir"] = args.logdir + "/" + aim_logger.version
-    main(**config, loggers=[aim_logger])
+    if config.get("flat_logdir", False):
+        config["logdir"] = args.logdir
+    else:
+        config["logdir"] = args.logdir + "/" + aim_logger.version
+    _MAIN_KEYS = {
+        "model", "setting", "model_params", "dataset_params", "trainer_params",
+        "evaluation_params", "logdir", "seed", "config", "table7_row",
+    }
+    main(**{k: v for k, v in config.items() if k in _MAIN_KEYS}, loggers=[aim_logger])

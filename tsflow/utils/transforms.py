@@ -165,10 +165,15 @@ class AddMeanFeature(MapTransformation):
         self.setting = setting
 
     def map_transform(self, data: DataEntry, is_train: bool) -> DataEntry:
-        if "item_id" in data:
-            id = data["item_id"]
+        if "feat_static_cat" in data and len(data["feat_static_cat"]) > 0:
+            id = int(data["feat_static_cat"][0])
+        elif "item_id" in data:
+            try:
+                id = int(data["item_id"])
+            except (ValueError, TypeError):
+                id = data["item_id"]
         else:
-            id = data["feat_static_cat"][0]
+            id = 0
         if is_train:
             if id in self.train_means.keys():
                 scale = self.train_means[id]
@@ -179,8 +184,10 @@ class AddMeanFeature(MapTransformation):
         else:
             if id in self.train_means.keys():
                 scale = self.train_means[id]
+            elif isinstance(id, int):
+                scale = self.train_means.get(id % self.train_length, next(iter(self.train_means.values())))
             else:
-                scale = self.train_means[id % self.train_length]
+                scale = next(iter(self.train_means.values()))
 
         data[self.feature_name] = scale
         return data
@@ -204,10 +211,15 @@ class AddStdFeature(MapTransformation):
         self.train_length = train_length
 
     def map_transform(self, data: DataEntry, is_train: bool) -> DataEntry:
-        if "item_id" in data:
-            id = data["item_id"]
+        if "feat_static_cat" in data and len(data["feat_static_cat"]) > 0:
+            id = int(data["feat_static_cat"][0])
+        elif "item_id" in data:
+            try:
+                id = int(data["item_id"])
+            except (ValueError, TypeError):
+                id = data["item_id"]
         else:
-            id = data["feat_static_cat"][0]
+            id = 0
         if is_train:
             if id in self.train_means.keys():
                 scale = self.train_means[id]
@@ -218,8 +230,10 @@ class AddStdFeature(MapTransformation):
         else:
             if id in self.train_means.keys():
                 scale = self.train_means[id]
+            elif isinstance(id, int):
+                scale = self.train_means.get(id % self.train_length, next(iter(self.train_means.values())))
             else:
-                scale = self.train_means[id % self.train_length]
+                scale = next(iter(self.train_means.values()))
 
         data[self.feature_name] = scale
         return data

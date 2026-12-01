@@ -10,7 +10,6 @@ from torchtyping import TensorType, patch_typeguard
 from typeguard import typechecked
 
 from tsflow.arch import BackboneModel
-from tsflow.arch.backbones import BackboneModelMultivariate
 from tsflow.model._base import PREDICTION_INPUT_NAMES, TSFlowBase
 from tsflow.utils.gaussian_process import Q0Dist
 from tsflow.utils.util import LongScaler
@@ -37,6 +36,7 @@ class TSFlowCond(TSFlowBase):
         num_steps: int = 16,
         solver: str = "euler",
         matching: str = "random",
+        sigm: float = 0.001,
     ):
         super().__init__(
             context_length=context_length,
@@ -50,6 +50,7 @@ class TSFlowCond(TSFlowBase):
             num_steps=num_steps,
             solver=solver,
             matching=matching,
+            sigm=sigm,
         )
         num_features = 2 + (len(self.lags_seq) if use_lags else 0)
 
@@ -62,7 +63,7 @@ class TSFlowCond(TSFlowBase):
                 target_dim=target_dim,
             )
         else:
-            self.backbone = BackboneModelMultivariate(
+            self.backbone = BackboneModel(
                 **backbone_params,
                 num_features=num_features,
                 target_dim=target_dim,
@@ -71,11 +72,13 @@ class TSFlowCond(TSFlowBase):
         self.setting = setting
         self.guidance_scale = 0
         self.sigmax = self.sigmin
+        prior_kwargs = dict(prior_params)
+        prior_kwargs.pop("iso", None)
         self.q0 = Q0Dist(
-            **prior_params,
+            **prior_kwargs,
             prediction_length=prediction_length,
             freq=self.freq,
-            iso=1e-1 if self.prior != Prior.ISO else 0,
+            iso=prior_params.get("iso", 1e-1 if self.prior != Prior.ISO else 0),
         )
 
     @typechecked

@@ -13,6 +13,7 @@ wiki2k_download_link: str = (
 
 
 def get_gts_dataset(dataset_name):
+    custom_path = default_dataset_path / dataset_name
     if dataset_name == "wiki2000_nips":
         wiki_dataset_path = default_dataset_path / dataset_name
         Path(default_dataset_path).mkdir(parents=True, exist_ok=True)
@@ -31,6 +32,12 @@ def get_gts_dataset(dataset_name):
             metadata=wiki_dataset_path / "metadata",
             train=wiki_dataset_path / "train",
             test=wiki_dataset_path / "test",
+        )
+    elif custom_path.exists() and (custom_path / "metadata.json").exists():
+        return load_datasets(
+            metadata=custom_path,
+            train=custom_path / "train",
+            test=custom_path / "test",
         )
     else:
         return get_dataset(dataset_name)

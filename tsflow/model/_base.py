@@ -67,8 +67,10 @@ class TSFlowBase(pl.LightningModule):
         self.times = []
         self.sigmin = sigm
         self.sigmax = 1 if self.prior != Prior.ISO else self.sigmin
+        prior_kwargs = dict(prior_params)
+        prior_kwargs.pop("iso", None)
         self.q0 = Q0Dist(
-            **prior_params,
+            **prior_kwargs,
             prediction_length=prediction_length,
             freq=self.freq,
             iso=1e-2 if self.prior != Prior.ISO else 0,
@@ -78,7 +80,15 @@ class TSFlowBase(pl.LightningModule):
         raise NotImplementedError()
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.parameters(), **self.optimizer_params)
+        params = dict(self.optimizer_params)
+        name = str(params.pop("name", "adamw")).lower()
+        if name == "adam":
+            optimizer = torch.optim.Adam(self.parameters(), **params)
+        elif name == "adamw":
+            optimizer = torch.optim.AdamW(self.parameters(), **params)
+        else:
+            raise ValueError(f"unknown optimizer: {name}")
+
         return [optimizer]
 
     @typechecked
