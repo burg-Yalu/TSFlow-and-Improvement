@@ -39,6 +39,8 @@ logs/
 logs_custom/
 logs_double_gp/
 results_double_gp/
+logs_double_gp_official/
+results_double_gp_official/
 wandb/
 lightning_logs/
 *.ckpt

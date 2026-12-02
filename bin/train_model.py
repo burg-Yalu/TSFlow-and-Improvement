@@ -87,17 +87,19 @@ def evaluate_conditional(
 
     test_transform = test_splitter
     if model.setting == "univariate":
-        batch_size = 1024 * 64 // num_samples
+        batch_size = min(1024 * 64 // num_samples, 128 if num_samples >= 64 else 1024 * 64 // num_samples)
+        batch_size = max(1, batch_size)
         evaluator = Evaluator(num_workers=1)
     elif model.setting == "multivariate":
         batch_size = 1
         evaluator = MultivariateEvaluator(target_agg_funcs={"sum": np.sum})
-    predictor = model.get_predictor(
-        test_transform,
-        batch_size=batch_size,
-        device=model_params["device"],
-    )
-    def _run_eval():
+
+    def _run_eval(bs):
+        predictor = model.get_predictor(
+            test_transform,
+            batch_size=bs,
+            device=model_params["device"],
+        )
         forecast_it, ts_it = make_evaluation_predictions(
             dataset=transformed_testdata,
             predictor=predictor,
@@ -105,12 +107,20 @@ def evaluate_conditional(
         )
         return list(tqdm(forecast_it, total=len(transformed_testdata))), list(ts_it)
 
-    try:
-        forecasts, tss = _run_eval()
-    except torch.cuda.OutOfMemoryError:
-        logging.warning("CUDA OOM during final evaluation - clearing cache and retrying once")
-        torch.cuda.empty_cache()
-        forecasts, tss = _run_eval()
+    cur_bs = batch_size
+    while True:
+        try:
+            forecasts, tss = _run_eval(cur_bs)
+            break
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if cur_bs <= 8:
+                raise
+            next_bs = max(8, cur_bs // 2)
+            logging.warning(
+                f"CUDA OOM during final evaluation at batch_size={cur_bs} - clearing cache and retrying with batch_size={next_bs}"
+            )
+            cur_bs = next_bs
     metrics, _ = evaluator(tss, forecasts)
     metrics["CRPS"] = metrics["mean_wQuantileLoss"]
     select = ["CRPS", "ND", "NRMSE"]

@@ -1,0 +1,59 @@
+model: conditional
+setting: univariate
+model_params:
+  backbone_params:
+    input_dim: 1
+    output_dim: 1
+    step_emb: 64
+    num_residual_blocks: 3
+    residual_block: s4
+    hidden_dim: 64
+    dropout: 0.0
+    init_skip: false
+    feature_skip: true
+    bidirectional: true
+  freq: H
+  normalization: longmean
+  context_length: 24
+  prediction_length: 24
+  use_ema: true
+  use_lags: true
+  num_steps: 32
+  solver: euler
+  matching: random
+  device: cuda:0
+  optimizer_params:
+    lr: 0.001
+    weight_decay: 0.0
+  prior_params:
+    kernel: ou
+    gamma: 1
+    context_freqs: 14
+  ema_params:
+    beta: 0.9999
+    update_after_step: 128
+    update_every: 1
+  flow_gp_params:
+    enabled: false
+    l: 2.0
+    alpha: 1.0
+    beta: 0.0
+    noise_scheme: none
+    use_series_corr: true
+    prior_mean: linear
+    series_cov_mode: prior_kernel
+dataset_params:
+  dataset: solar_nips
+  num_batches_per_epoch: 128
+  batch_size: 64
+trainer_params:
+  gradient_clip_val: 0.5
+  max_epochs: 400
+  num_sanity_val_steps: 0
+evaluation_params:
+  num_samples: 16
+  use_validation_set: true
+  eval_every: 20
+  do_final_eval: true
+seed: 6432
+table7_row: G0_TSFlow_Original

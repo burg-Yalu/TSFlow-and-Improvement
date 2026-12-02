@@ -91,11 +91,11 @@ def build_cuda_env(gpu_id: int) -> Dict[str, str]:
     return env
 
 
-def run_single_job(job: Dict, gpu_id: int) -> Dict:
+def run_single_job(job: Dict, gpu_id: int, log_root: Path) -> Dict:
     ds_key = job["dataset_key"]
     group = job["group"]
     cfg_path = REPO_ROOT / job["config_path"]
-    logdir = LOG_ROOT / ds_key / group
+    logdir = log_root / ds_key / group
     logdir.mkdir(parents=True, exist_ok=True)
     stdout_log = logdir / "launcher_stdout.log"
 
@@ -134,8 +134,9 @@ def run_single_job(job: Dict, gpu_id: int) -> Dict:
 
 def main():
     parser = argparse.ArgumentParser(description="Run Double-GP Bridge ablation experiments (no VRAM cap).")
-    parser.add_argument("--datasets", nargs="*", default=None, help="Filter dataset keys: etth1 jena exchange")
-    parser.add_argument("--groups", nargs="*", default=None, help="Filter groups: G1_Midpoint_Ctrl ...")
+    parser.add_argument("--suite", choices=["custom", "official"], default="custom", help="Experiment suite: custom (ETTh1/Jena/Exchange) or official (Solar/Electricity/Traffic 400ep)")
+    parser.add_argument("--datasets", nargs="*", default=None, help="Filter dataset keys")
+    parser.add_argument("--groups", nargs="*", default=None, help="Filter groups: G0_TSFlow_Original ...")
     parser.add_argument("--gpus", type=str, default="1,2,3", help="Comma-separated GPU IDs to use (default: 1,2,3)")
     parser.add_argument("--workers-per-gpu", type=int, default=3, help="Concurrent jobs per GPU (default: 3)")
     parser.add_argument("--force", action="store_true", help="Re-run even if a completed results.yaml exists")
@@ -143,17 +144,24 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print plan & GPU status without launching")
     args = parser.parse_args()
 
-    if not MANIFEST_PATH.exists():
-        raise FileNotFoundError(f"Manifest not found: {MANIFEST_PATH}. Run scripts/build_double_gp_configs.py first.")
+    if args.suite == "official":
+        manifest_path = REPO_ROOT / "configs_double_gp_official" / "config_manifest.json"
+        log_root = REPO_ROOT / "logs_double_gp_official"
+    else:
+        manifest_path = MANIFEST_PATH
+        log_root = LOG_ROOT
 
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}.")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     jobs = []
     for entry in manifest:
         if args.datasets and entry["dataset_key"] not in args.datasets:
             continue
         if args.groups and entry["group"] not in args.groups:
             continue
-        logdir = LOG_ROOT / entry["dataset_key"] / entry["group"]
+        logdir = log_root / entry["dataset_key"] / entry["group"]
         existing = find_existing_ok_run(logdir)
         if existing is not None and not args.force:
             print(f"[SKIP ] Already completed: {entry['dataset_key']} / {entry['group']} ({existing.name})", flush=True)
@@ -168,10 +176,10 @@ def main():
         raise ValueError("No GPU IDs specified!")
 
     total_workers = len(gpu_ids) * args.workers_per_gpu
-    print(f"Planned jobs: {len(jobs)} | GPUs: {gpu_ids} | Workers/GPU: {args.workers_per_gpu} (Total parallel: {total_workers})", flush=True)
+    print(f"Suite: {args.suite} | Planned jobs: {len(jobs)} | GPUs: {gpu_ids} | Workers/GPU: {args.workers_per_gpu} (Total parallel: {total_workers})", flush=True)
     for i, j in enumerate(jobs, 1):
         print(
-            f"  {i:2d}. {j['dataset_key']:8s} | {j['group']:26s} | "
+            f"  {i:2d}. {j['dataset_key']:11s} | {j['group']:26s} | "
             f"solver={j['solver']}({j['num_steps']}) | GP={j['flow_gp_enabled']} "
             f"l={j['l']} alpha={j['alpha']} noise={j['noise_scheme']}(beta={j['beta']}) corr={j['use_series_corr']}",
             flush=True,
@@ -194,7 +202,7 @@ def main():
                 time.sleep(idx * 3.0)
             gid = slot_queue.get()
             try:
-                return run_single_job(job, gid)
+                return run_single_job(job, gid, log_root)
             finally:
                 slot_queue.put(gid)
 
@@ -205,21 +213,25 @@ def main():
             for fut in as_completed(futs):
                 summary.append(fut.result())
 
-        LOG_ROOT.mkdir(parents=True, exist_ok=True)
-        (LOG_ROOT / "run_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        log_root.mkdir(parents=True, exist_ok=True)
+        (log_root / "run_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         n_ok = sum(1 for r in summary if r["ok"])
         print(f"\n[TRAIN COMPLETE] Elapsed {(time.time() - t_all) / 60:.1f} min | {n_ok}/{len(summary)} succeeded.", flush=True)
 
     if args.auto_eval:
         eval_gpu = gpu_ids[0]
-        print(f"\n[AUTO-EVAL] Running unified G0-G5 evaluation, CSV export, plotting & packaging on GPU {eval_gpu}...", flush=True)
+        print(f"\n[AUTO-EVAL] Running unified evaluation, CSV export, plotting & packaging on GPU {eval_gpu}...", flush=True)
         eval_cmd = [
             str(PYTHON_BIN),
             str(REPO_ROOT / "scripts" / "eval_and_report_double_gp.py"),
+            "--suite",
+            args.suite,
             "--device",
             "cuda:0",
             "--package",
         ]
+        if args.suite == "official":
+            eval_cmd.extend(["--eval-seed", "6432"])
         if args.datasets:
             eval_cmd.extend(["--datasets", *args.datasets])
         res = subprocess.run(eval_cmd, cwd=str(REPO_ROOT), env=build_cuda_env(eval_gpu))

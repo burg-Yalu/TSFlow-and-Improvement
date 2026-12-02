@@ -57,16 +57,25 @@ DATASET_DISPLAY = {
     "etth1": "ETTh1 (24→24, D=7)",
     "jena": "Jena Climate (24→24, D=14)",
     "exchange": "Exchange Rate (30→30, D=8)",
+    "solar": "Solar (24→24, D=137)",
+    "electricity": "Electricity (24→24, D=370)",
+    "traffic": "Traffic (24→24, D=963)",
 }
 DATASET_GLUONTS_NAME = {
     "etth1": "etth1",
     "jena": "jena_climate",
     "exchange": "exchange_rate_nips",
+    "solar": "solar_nips",
+    "electricity": "electricity_nips",
+    "traffic": "traffic_nips",
 }
 G0_DIRS = {
     "etth1": REPO_ROOT / "logs_custom" / "etth1_T2",
     "jena": REPO_ROOT / "logs_custom" / "jena_T2",
     "exchange": REPO_ROOT / "logs_custom" / "exchange_eval",
+    "solar": REPO_ROOT / "logs_double_gp_official" / "solar" / "G0_TSFlow_Original",
+    "electricity": REPO_ROOT / "logs_double_gp_official" / "electricity" / "G0_TSFlow_Original",
+    "traffic": REPO_ROOT / "logs_double_gp_official" / "traffic" / "G0_TSFlow_Original",
 }
 
 GROUP_ORDER = [
@@ -174,23 +183,35 @@ def evaluate_checkpoint(
         future_length=pred_len,
         mode="test",
     )
-    batch_size = max(1, 1024 * 64 // num_samples)
-    predictor = model.get_predictor(test_splitter, batch_size=batch_size, device=device)
-
+    batch_size = max(1, min(1024 * 64 // num_samples, 128 if num_samples >= 64 else 1024 * 64 // num_samples))
     transformed_testdata = transformation.apply(dataset.test, is_train=False)
     if torch.cuda.is_available() and "cuda" in device:
         torch.cuda.synchronize()
     t0 = time.time()
-    forecast_it, ts_it = make_evaluation_predictions(
-        dataset=transformed_testdata,
-        predictor=predictor,
-        num_samples=num_samples,
-    )
-    forecasts = list(forecast_it)
-    tss = list(ts_it)
+    cur_bs = batch_size
+    while True:
+        try:
+            predictor = model.get_predictor(test_splitter, batch_size=cur_bs, device=device)
+            forecast_it, ts_it = make_evaluation_predictions(
+                dataset=transformed_testdata,
+                predictor=predictor,
+                num_samples=num_samples,
+            )
+            forecasts = list(forecast_it)
+            tss = list(ts_it)
+            break
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if cur_bs <= 8:
+                raise
+            cur_bs = max(8, cur_bs // 2)
     if torch.cuda.is_available() and "cuda" in device:
         torch.cuda.synchronize()
     eval_time_s = time.time() - t0
+
+    del model, predictor
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     evaluator = Evaluator(num_workers=1)
     gts_metrics, _ = evaluator(tss, forecasts)
@@ -282,10 +303,6 @@ def evaluate_checkpoint(
                 "p75": float(p75[j]),
                 "p95": float(p95[j]),
             })
-
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
     return summary_row, curve_rows, traj_rows
 
@@ -530,11 +547,16 @@ def plot_fig4_trajectories(df_sum: pd.DataFrame, df_traj: pd.DataFrame):
     plt.close()
 
 
-def write_markdown_report(df_sum: pd.DataFrame):
+def write_markdown_report(df_sum: pd.DataFrame, suite: str = "custom", eval_seed: int = 1234):
+    title = (
+        "# TSFlow 原版官方基准（400 Epoch）双 GP 流桥验证报告"
+        if suite == "official"
+        else "# TSFlow 时空耦合双 GP 流桥（Double-GP Bridge）消融实验报告"
+    )
     lines = [
-        "# TSFlow 时空耦合双 GP 流桥（Double-GP Bridge）消融实验报告",
+        title,
         "",
-        "## 1. 总体指标对比（100 样本统一评测，`eval_seed=1234`，等算力 32 NFE）",
+        f"## 1. 总体指标对比（100 样本统一评测，`eval_seed={eval_seed}`，等算力 32 NFE）",
         "",
         "| Dataset | Group | Solver (NFE) | CRPS ↓ | Δ vs G0 | ND ↓ | NRMSE ↓ | PICP@90% (→0.90) | PICP@50% (→0.50) | NMPIW@90% | Winkler@90% ↓ | ACE ↓ |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -553,32 +575,36 @@ def write_markdown_report(df_sum: pd.DataFrame):
                 f"{r['PICP_90']:.4f} | {r['PICP_50']:.4f} | {r['NMPIW_90']:.5f} | {r['Winkler_90']:.5f} | {r['ACE']:.4f} |"
             )
 
+    if suite == "custom":
+        lines.extend([
+            "",
+            "## 2. 核心实验结论",
+            "",
+            "1. **ETTh1 (`24->24, D=7`) — 双 GP 流桥取得全面突破，且验证了时空耦合与路径正则化作用**：",
+            "   - 仅切换二阶中点求解器 (`G1`) 会令 CRPS 略微上升 `+0.77%`（`0.15437 -> 0.15555`），排除了纯求解器带来的虚假收益。",
+            "   - 引入时空 Kronecker 耦合双 GP 流桥 **`G3 (NO NOISE, l=2.0)`** 后，测试集 CRPS 降低 **`-6.20%`**（`0.15437 -> 0.14481`），ND 降低 **`-7.83%`**，NRMSE 大幅降低 **`-14.06%`**（`0.38500 -> 0.33088`），同时 `PICP@90% = 0.8988`、`PICP@50% = 0.5009`、`ACE = 0.0105` 几乎贴合完美校准对角线。",
+            "   - 反向消融 **`G5 (NoCorr, 去掉时间轴相关矩阵 L_series)`** 虽然 CRPS 接近（`0.14446`），但其 90% 置信区间发生严重欠覆盖塌缩（`PICP@90%` 跌至 `0.8350`），`Winkler@90%` 恶化至全场最差（`1.18889`），直接证明了 Kronecker 时间轴先验相关性耦合对保持概率区间校准的必要性。",
+            "   - 从验证集曲线（`fig3`）可见，`G0/G1/G4` 在 Epoch 40 后均出现明显的验证集过拟合（Val CRPS 攀升至 `0.233–0.241`），而 `G3` 全程保持平稳低位（`0.191–0.204`），说明连续 GP 流桥起到了有效的路径级正则化作用。",
+            "2. **Jena Climate (`24->24, D=14`) — 显著修复原版 TSFlow 欠覆盖缺陷，CRPS 与校准双赢**：",
+            "   - 原版 `G0` 存在明显区间欠覆盖（`PICP@90% = 0.8116`，`PICP@50% = 0.4158`，`ACE = 0.0689`）。",
+            "   - **`G2 (NO NOISE, l=1.5)`** 在 CRPS（`0.02004`，`-1.12%`）、NRMSE（`0.06006`）、`Winkler@90%`（`0.14586`）、`PICP@90%`（`0.8776`，提升 `+6.6` 个百分点）和 `ACE`（`0.0257`，降低 **`62.7%`**）五项核心指标上均取得最优，且全面优于去掉时间轴相关的 `G5 (NoCorr)`。",
+            "3. **Exchange Rate (`30->30, D=8`) — 清晰的适用边界：校准度减半误差，但超低波动随机游走序列更偏好直线路径**：",
+            "   - `G3 (NO NOISE, l=2.0)` 依然显著改善区间校准（`PICP@90%`: `0.8750 -> 0.9092`，`PICP@50%`: `0.4925 -> 0.4967`，`ACE` 减半：`0.0246 -> 0.0123`），但原版直线流 `G0` 在 CRPS（`0.00786`）和 Winkler（`0.05670`）上仍占优（`G3` 略增 `+2.03%`）。",
+            "   - 机理清晰：Exchange Rate 相对波动极小（CRPS 仅 ~0.0079），接近低噪随机游走，流桥中段探索幅度 `alpha=0.3` 相对残差尺度依然偏宽；双 GP 流桥的优势集中于中高波动、结构复杂的物理/负荷时序（如 ETTh1、Jena Climate）。",
+            "4. **关键消融发现：`INCREASING NOISE` (`G4`) 在条件时序预测中全面劣于 `NO NOISE` (`G2/G3`)**：",
+            "   - 在全部 3 个数据集上，参照 GP-CFM Table 2 设计的终点加噪 `G4` 均造成 CRPS 与 Winkler 显著退化（Jena CRPS 飙升 `+49.83%`，Exchange `PICP@90%` 膨胀至 `0.9817`、`ACE = 0.1919`）。",
+            "   - 根源在于 `TSFlowCond` 采用 `LongScaler` 按全局幅值归一化，像 Jena 气压 `p (mbar) ~ 1000` 这类通道的归一化相对波动仅有 `~0.003`；在终点 `t=1` 强行注入固定标准差 `sqrt(beta)=0.071` 的噪声会将目标分布 `q_1` 抹宽 20 倍以上。因此**在条件时序预测中，必须采用精确钉扎终点的 `NO NOISE` 双 GP 流桥（`s_1 = x_1`）**。",
+        ])
+
     lines.extend([
         "",
-        "## 2. 核心实验结论",
-        "",
-        "1. **ETTh1 (`24->24, D=7`) — 双 GP 流桥取得全面突破，且验证了时空耦合与路径正则化作用**：",
-        "   - 仅切换二阶中点求解器 (`G1`) 会令 CRPS 略微上升 `+0.77%`（`0.15437 -> 0.15555`），排除了纯求解器带来的虚假收益。",
-        "   - 引入时空 Kronecker 耦合双 GP 流桥 **`G3 (NO NOISE, l=2.0)`** 后，测试集 CRPS 降低 **`-6.20%`**（`0.15437 -> 0.14481`），ND 降低 **`-7.83%`**，NRMSE 大幅降低 **`-14.06%`**（`0.38500 -> 0.33088`），同时 `PICP@90% = 0.8988`、`PICP@50% = 0.5009`、`ACE = 0.0105` 几乎贴合完美校准对角线。",
-        "   - 反向消融 **`G5 (NoCorr, 去掉时间轴相关矩阵 L_series)`** 虽然 CRPS 接近（`0.14446`），但其 90% 置信区间发生严重欠覆盖塌缩（`PICP@90%` 跌至 `0.8350`），`Winkler@90%` 恶化至全场最差（`1.18889`），直接证明了 Kronecker 时间轴先验相关性耦合对保持概率区间校准的必要性。",
-        "   - 从验证集曲线（`fig3`）可见，`G0/G1/G4` 在 Epoch 40 后均出现明显的验证集过拟合（Val CRPS 攀升至 `0.233–0.241`），而 `G3` 全程保持平稳低位（`0.191–0.204`），说明连续 GP 流桥起到了有效的路径级正则化作用。",
-        "2. **Jena Climate (`24->24, D=14`) — 显著修复原版 TSFlow 欠覆盖缺陷，CRPS 与校准双赢**：",
-        "   - 原版 `G0` 存在明显区间欠覆盖（`PICP@90% = 0.8116`，`PICP@50% = 0.4158`，`ACE = 0.0689`）。",
-        "   - **`G2 (NO NOISE, l=1.5)`** 在 CRPS（`0.02004`，`-1.12%`）、NRMSE（`0.06006`）、`Winkler@90%`（`0.14586`）、`PICP@90%`（`0.8776`，提升 `+6.6` 个百分点）和 `ACE`（`0.0257`，降低 **`62.7%`**）五项核心指标上均取得最优，且全面优于去掉时间轴相关的 `G5 (NoCorr)`。",
-        "3. **Exchange Rate (`30->30, D=8`) — 清晰的适用边界：校准度减半误差，但超低波动随机游走序列更偏好直线路径**：",
-        "   - `G3 (NO NOISE, l=2.0)` 依然显著改善区间校准（`PICP@90%`: `0.8750 -> 0.9092`，`PICP@50%`: `0.4925 -> 0.4967`，`ACE` 减半：`0.0246 -> 0.0123`），但原版直线流 `G0` 在 CRPS（`0.00786`）和 Winkler（`0.05670`）上仍占优（`G3` 略增 `+2.03%`）。",
-        "   - 机理清晰：Exchange Rate 相对波动极小（CRPS 仅 ~0.0079），接近低噪随机游走，流桥中段探索幅度 `alpha=0.3` 相对残差尺度依然偏宽；双 GP 流桥的优势集中于中高波动、结构复杂的物理/负荷时序（如 ETTh1、Jena Climate）。",
-        "4. **关键消融发现：`INCREASING NOISE` (`G4`) 在条件时序预测中全面劣于 `NO NOISE` (`G2/G3`)**：",
-        "   - 在全部 3 个数据集上，参照 GP-CFM Table 2 设计的终点加噪 `G4` 均造成 CRPS 与 Winkler 显著退化（Jena CRPS 飙升 `+49.83%`，Exchange `PICP@90%` 膨胀至 `0.9817`、`ACE = 0.1919`）。",
-        "   - 根源在于 `TSFlowCond` 采用 `LongScaler` 按全局幅值归一化，像 Jena 气压 `p (mbar) ~ 1000` 这类通道的归一化相对波动仅有 `~0.003`；在终点 `t=1` 强行注入固定标准差 `sqrt(beta)=0.071` 的噪声会将目标分布 `q_1` 抹宽 20 倍以上。因此**在条件时序预测中，必须采用精确钉扎终点的 `NO NOISE` 双 GP 流桥（`s_1 = x_1`）**。",
-        "",
-        "## 3. 核心可视化图表",
+        "## 3. 核心可视化图表" if suite == "custom" else "## 2. 核心可视化图表",
         "- [fig1_ablation_metrics_comparison.png](figures/fig1_ablation_metrics_comparison.png)",
         "- [fig2_calibration_reliability_diagrams.png](figures/fig2_calibration_reliability_diagrams.png)",
         "- [fig3_training_loss_and_val_crps.png](figures/fig3_training_loss_and_val_crps.png)",
         "- [fig4_trajectory_and_ci_comparison.png](figures/fig4_trajectory_and_ci_comparison.png)",
         "",
-        "## 4. 结构化数据 CSV 清单",
+        "## 4. 结构化数据 CSV 清单" if suite == "custom" else "## 3. 结构化数据 CSV 清单",
         "- [double_gp_metrics_summary.csv](csv/double_gp_metrics_summary.csv)",
         "- [double_gp_training_curves.csv](csv/double_gp_training_curves.csv)",
         "- [double_gp_calibration_curve.csv](csv/double_gp_calibration_curve.csv)",
@@ -588,14 +614,35 @@ def write_markdown_report(df_sum: pd.DataFrame):
 
 
 def main():
+    global OUT_ROOT, CSV_DIR, FIG_DIR, DATASET_ORDER
     parser = argparse.ArgumentParser(description="Evaluate Double-GP ablation runs, export CSVs and figures.")
+    parser.add_argument("--suite", choices=["custom", "official"], default="custom")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-samples", type=int, default=100)
     parser.add_argument("--eval-seed", type=int, default=1234)
-    parser.add_argument("--datasets", nargs="*", default=DATASET_ORDER)
+    parser.add_argument("--datasets", nargs="*", default=None)
     parser.add_argument("--replot-only", action="store_true", help="Reload existing CSVs to regenerate figures & report.")
-    parser.add_argument("--package", action="store_true", help="Also build tsflow_double_gp_outputs.tar.gz")
+    parser.add_argument("--package", action="store_true", help="Also build packaged tar.gz archive")
     args = parser.parse_args()
+
+    if args.suite == "official":
+        DATASET_ORDER = ["solar", "electricity", "traffic"]
+        OUT_ROOT = REPO_ROOT / "results_double_gp_official"
+        log_root = REPO_ROOT / "logs_double_gp_official"
+        tar_name = "tsflow_double_gp_official_outputs.tar.gz"
+        arc_name = "results_double_gp_official"
+        groups_to_eval = ["G2_DoubleGP_NoNoise_l1.5", "G3_DoubleGP_NoNoise_l2.0"]
+    else:
+        DATASET_ORDER = ["etth1", "jena", "exchange"]
+        OUT_ROOT = REPO_ROOT / "results_double_gp"
+        log_root = REPO_ROOT / "logs_double_gp"
+        tar_name = "tsflow_double_gp_outputs.tar.gz"
+        arc_name = "results_double_gp"
+        groups_to_eval = GROUP_ORDER[1:]
+
+    CSV_DIR = OUT_ROOT / "csv"
+    FIG_DIR = OUT_ROOT / "figures"
+    datasets = args.datasets if args.datasets else DATASET_ORDER
 
     CSV_DIR.mkdir(parents=True, exist_ok=True)
     FIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -609,12 +656,12 @@ def main():
         plot_fig2_reliability(df_cal)
         plot_fig3_training_curves(df_tr)
         plot_fig4_trajectories(df_sum, df_traj)
-        write_markdown_report(df_sum)
+        write_markdown_report(df_sum, suite=args.suite, eval_seed=args.eval_seed)
         print(f"Replotted figures and updated report under: {OUT_ROOT}/")
         if args.package:
-            tar_path = REPO_ROOT / "tsflow_double_gp_outputs.tar.gz"
+            tar_path = REPO_ROOT / tar_name
             with tarfile.open(tar_path, "w:gz") as tar:
-                tar.add(OUT_ROOT, arcname="results_double_gp")
+                tar.add(OUT_ROOT, arcname=arc_name)
             print(f"Packaged archive: {tar_path}")
         return
 
@@ -623,11 +670,11 @@ def main():
     traj_rows: List[Dict] = []
     train_rows: List[Dict] = []
 
-    for ds in args.datasets:
-        # 1. Existing G0 baseline
+    for ds in datasets:
+        # 1. G0 baseline
         g0_run = find_latest_run(G0_DIRS[ds])
         if g0_run is not None:
-            print(f"[EVAL] {ds:8s} | G0_TSFlow_Original ({g0_run})")
+            print(f"[EVAL] {ds:11s} | G0_TSFlow_Original ({g0_run})", flush=True)
             s_row, c_rows, t_rows = evaluate_checkpoint(
                 g0_run, ds, "G0_TSFlow_Original", args.device, args.eval_seed, args.num_samples
             )
@@ -638,13 +685,13 @@ def main():
             for m in tr:
                 train_rows.append({"dataset_key": ds, "group": "G0_TSFlow_Original", **m})
 
-        # 2. New G1-G5 runs
-        for g in GROUP_ORDER[1:]:
-            run_dir = find_latest_run(REPO_ROOT / "logs_double_gp" / ds / g)
+        # 2. Double-GP / ablation runs
+        for g in groups_to_eval:
+            run_dir = find_latest_run(log_root / ds / g)
             if run_dir is None:
-                print(f"[MISS] {ds:8s} | {g} (not found yet)")
+                print(f"[MISS] {ds:11s} | {g} (not found yet)", flush=True)
                 continue
-            print(f"[EVAL] {ds:8s} | {g} ({run_dir})")
+            print(f"[EVAL] {ds:11s} | {g} ({run_dir})", flush=True)
             s_row, c_rows, t_rows = evaluate_checkpoint(
                 run_dir, ds, g, args.device, args.eval_seed, args.num_samples
             )
@@ -689,13 +736,13 @@ def main():
     plot_fig2_reliability(df_cal)
     plot_fig3_training_curves(df_tr)
     plot_fig4_trajectories(df_sum, df_traj)
-    write_markdown_report(df_sum)
+    write_markdown_report(df_sum, suite=args.suite, eval_seed=args.eval_seed)
     print(f"\nCSVs, figures, and report saved under: {OUT_ROOT}/")
 
     if args.package:
-        tar_path = REPO_ROOT / "tsflow_double_gp_outputs.tar.gz"
+        tar_path = REPO_ROOT / tar_name
         with tarfile.open(tar_path, "w:gz") as tar:
-            tar.add(OUT_ROOT, arcname="results_double_gp")
+            tar.add(OUT_ROOT, arcname=arc_name)
         print(f"Packaged archive: {tar_path}")
 
 
